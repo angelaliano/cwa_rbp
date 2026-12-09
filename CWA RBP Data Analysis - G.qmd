@@ -1,0 +1,506 @@
+---
+title: "cwa data analysis"
+format: html
+editor: visual
+---
+
+```{r}
+library(tidyverse)
+library(scales)
+library(plotly)
+library(htmltools)
+library(gt)
+library(gtExtras)
+library(systemfonts)
+rand <- read_csv("rand_hospitals.csv") %>%
+  filter(state != "CT")
+fin_all <- read_csv("financials_nashp_all.csv", na = c("", "NA", "."))
+
+# compile, format all
+fin_all <- fin_all %>% select(-breakeaven)
+fin_all <- fin_all %>%
+  mutate(
+    net_income = as.numeric(gsub(",", "", net_income)),
+    net_profit = as.numeric(net_profit)
+  )
+
+fin_24 <- fin_all %>%
+  filter(year == 2024)
+
+```
+
+```{r}
+# outpatient relative price, indicator
+rand <- rand %>%
+  mutate(
+    rp_op_cat = factor(
+      case_when(
+        rp_op < 1.5                 ~ "Below 150%",
+        rp_op >= 1.5 & rp_op < 2.0  ~ "150%-200%",
+        rp_op >= 2.0 & rp_op < 2.5  ~ "200%-250%",
+        rp_op >= 2.5 & rp_op < 3.0  ~ "250%-300%",
+        rp_op >= 3.0 & rp_op < 3.5 ~ "300%-350%",
+        rp_op >= 3.5                ~ "Above 350%"
+      ),
+      levels = c("Above 350%", "300%-350%", "250%-300%", "200%-250%", "150%-200%","Below 150%")))
+
+# outpatient relative price, quartile indicator
+
+rand <- rand %>%
+  mutate(
+    rp_op_quart = ntile(rp_op, 4),
+    rp_op_quart_cat = factor(
+      case_when(
+        rp_op_quart == 1 ~ "Low",
+        rp_op_quart == 2 ~ "Low-Moderate",
+        rp_op_quart == 3 ~ "High-Moderate",
+        rp_op_quart == 4 ~ "High"
+      ),
+      levels = c("High", "High-Moderate", "Low-Moderate", "Low")
+  ))
+
+# outpatient relative price, decile indicator
+rand <- rand %>%
+  mutate(
+    rp_op_dec = ntile(rp_op, 10),
+    rp_op_dec_cat = factor(rp_op_dec, levels = 10:1)
+    )
+
+# outpatient relative price, decile indicator, rated hospitals only.
+rand_rated <- rand %>%
+  filter(
+    !is.na(rp_op),
+    !is.na(five_star)
+  ) %>%
+  mutate(
+    rp_op_dec_rated = ntile(rp_op, 10),
+    rp_op_dec_rated_cat = factor(
+      rp_op_dec_rated,
+      levels = 10:1
+    )
+  )
+```
+
+```{r}
+# inpatient relative price indicator
+rand <- rand %>%
+  mutate(
+    rp_ip_cat = factor(
+      case_when(
+        rp_ip < 1.5                 ~ "Below 150%",
+        rp_ip >= 1.5 & rp_ip < 2.0  ~ "150%-200%",
+        rp_ip >= 2.0 & rp_ip < 2.5  ~ "200%-250%",
+        rp_ip >= 2.5 & rp_ip < 3.0  ~ "250%-300%",
+        rp_ip >= 3.0 & rp_ip < 3.5 ~ "300%-350%",
+        rp_ip >= 3.5                ~ "Above 350%"
+      ),
+      levels = c("Above 350%", "300%-350%", "250%-300%", "200%-250%", "150%-200%","Below 150%")))
+
+# inpatient relative price, quartile indicator
+
+rand <- rand %>%
+  mutate(
+    rp_ip_quart = ntile(rp_ip, 4),
+    rp_ip_quart_cat = factor(
+      case_when(
+        rp_ip_quart == 1 ~ "Low",
+        rp_ip_quart == 2 ~ "Low-Moderate",
+        rp_ip_quart == 3 ~ "High-Moderate",
+        rp_ip_quart == 4 ~ "High"
+      ),
+      levels = c("High", "High-Moderate", "Low-Moderate", "Low")
+    ))
+
+# inpatient relative price, decile indicator
+rand <- rand %>%
+  mutate(
+    rp_ip_dec = ntile(rp_ip, 10),
+    rp_ip_dec_cat = factor(rp_ip_dec, levels = 10:1)
+  )
+```
+
+```{r}
+# within-state quartiles
+rand <- rand %>%
+  group_by(state) %>%
+  mutate(
+    rp_op_quart_state = ntile(rp_op, 4),
+    rp_ip_quart_state = ntile(rp_ip, 4)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    rp_op_quart_state_cat = factor(rp_op_quart_state, levels = 4:1,
+                                   labels = c("High", "High-Moderate", "Low-Moderate", "Low")),
+    rp_ip_quart_state_cat = factor(rp_ip_quart_state, levels = 4:1,
+                                   labels = c("High", "High-Moderate", "Low-Moderate", "Low"))
+  )
+```
+
+```{r}
+# collapse fin_all to one row per hospital (mean across 2020-2022)
+fin_2022_avg <- fin_all %>%
+  filter(year >= 2020 & year <= 2022) %>%
+  group_by(ccn) %>%
+  summarize(
+    mean_net_income = if (all(is.na(net_income))) NA_real_
+                      else mean(net_income, na.rm = TRUE),
+    mean_net_profit = if (all(is.na(net_profit))) NA_real_
+                      else mean(net_profit, na.rm = TRUE),
+    n_years_income = sum(!is.na(net_income)),
+    n_years_profit = sum(!is.na(net_profit)),
+    .groups = "drop"
+  )
+
+# join with RAND
+rand_fin2022 <- rand %>%
+  left_join(fin_2022_avg, by = "ccn", relationship = "one-to-one")
+
+rand_fin2024 <- rand %>%
+  left_join(fin_24 %>% select(ccn, net_income, net_profit),
+            by = "ccn", relationship = "one-to-one")
+
+```
+
+# Defining Functions
+
+```{r}
+qualtable <- function(data, cat_type, state_in = NULL) {
+  if (!is.null(state_in)) {
+    data <- data %>%
+      filter(state == state_in)
+  }
+  data %>%
+    filter(!is.na({{cat_type}})) %>%
+    group_by({{cat_type}}) %>%
+    summarize(
+      n_hospitals = n(),
+      n_rated = sum(!is.na(five_star)),
+      mean_five_star = if (all(is.na(five_star))) NA_real_
+                      else mean(five_star, na.rm = TRUE),
+      median_five_star = if (all(is.na(five_star))) NA_real_
+                      else median(five_star, na.rm = TRUE),
+      n_4_or_5_star = sum(five_star >= 4, na.rm = TRUE),
+      prop_4_or_5 = if (n_rated == 0) NA_real_
+                    else n_4_or_5_star / n_rated, # might make more sense to take mean, na.rm
+      .groups = "drop"
+    )
+}
+
+fintable <- function(data, cat_type, income_in, profit_in, state_in = NULL) {
+  if (!is.null(state_in)) {
+    data <- data %>%
+      filter(state == state_in)
+  }
+  data %>%
+    filter(!is.na({{cat_type}})) %>%
+    group_by({{cat_type}}) %>%
+    summarize(
+      n_hospitals = n(),
+      n_net_income = sum(!is.na({{income_in}})),
+      n_net_profit = sum(!is.na({{profit_in}})),
+      unwtd_mean_net_income = if (all(is.na({{income_in}}))) NA_real_
+                              else mean({{income_in}}, na.rm = TRUE),
+      unwtd_mean_net_profit = if (all(is.na({{profit_in}}))) NA_real_
+                              else mean({{profit_in}}, na.rm = TRUE),
+      median_net_income = if (all(is.na({{income_in}}))) NA_real_
+                          else median({{income_in}}, na.rm = TRUE),
+      median_net_profit = if (all(is.na({{profit_in}}))) NA_real_
+                          else median({{profit_in}}, na.rm = TRUE),
+      .groups = "drop"
+    )
+}
+```
+
+# Main Tables: Quality
+
+## All States (NJ, NY PA)
+
+```{r}
+# Outpatient Relative Price : By 50% Blocks
+op_table_quality <- qualtable(rand, rp_op_cat)
+op_table_quality
+
+# Inpatient Relative Price: By 50% Blocks
+ip_table_quality <- qualtable(rand, rp_ip_cat)
+ip_table_quality
+
+# Outpatient Relative Price: By Quartile
+op_table_quality_quart <- qualtable(rand, rp_op_quart_cat)
+op_table_quality_quart
+
+# Inpatient Relative Price: By Quartile
+ip_table_quality_quart <- qualtable(rand, rp_ip_quart_cat)
+ip_table_quality_quart
+
+# Outpatient Relative Price: By Decile
+op_table_quality_dec <- qualtable(rand, rp_op_dec_cat)
+op_table_quality_dec
+
+# Inpatient Relative Price: By Decile
+ip_table_quality_dec <- qualtable(rand, rp_ip_dec_cat)
+ip_table_quality_dec
+
+# Inpatient Relative Price: By Decile, Rated Only
+op_table_quality_dec_rated <- qualtable(rand_rated, rp_op_dec_rated_cat)
+
+```
+
+```{r}
+# 90th percentile check
+
+# distribution of star ratings in the three highest deciles
+
+rand_rated %>%
+  filter(rp_op_dec_rated %in% c(8, 9, 10)) %>%
+  count(rp_op_dec_rated, five_star) %>%
+  tidyr::pivot_wider(
+    names_from = five_star,
+    values_from = n,
+    values_fill = 0,
+    names_prefix = "stars_"
+  ) %>%
+  arrange(rp_op_dec_rated)
+
+# individual hospitals in deciles 8, 9, and 10
+
+rand_rated %>%
+  filter(rp_op_dec_rated %in% c(8, 9, 10)) %>%
+  arrange(rp_op_dec_rated, five_star, desc(rp_op)) %>%
+  select(state, ccn, hospital, rp_op, five_star, rp_op_dec_rated)
+
+rand_rated %>%
+  filter(rp_op_dec_rated %in% c(8, 9, 10)) %>%
+  group_by(rp_op_dec_rated, state) %>%
+  summarize(
+    N = n(),
+    Mean_rating = mean(five_star),
+    N_4_or_5_star = sum(five_star >= 4),
+    Proportion_4_or_5 = mean(five_star >= 4),
+    .groups = "drop"
+  ) %>%
+  arrange(rp_op_dec_rated, state)
+```
+
+## State-by-State Breakdowns
+
+### *New Jersey*
+
+```{r}
+
+# Outpatient Relative Price : By 50% Blocks
+qualtable(rand, rp_op_cat, "NJ")
+
+# Inpatient Relative Price: By 50% Blocks
+qualtable(rand, rp_ip_cat, "NJ")
+
+# Outpatient Relative Price: By Quartile
+qualtable(rand, rp_op_quart_state_cat, "NJ")
+
+# Inpatient Relative Price: By Quartile
+qualtable(rand, rp_ip_quart_state_cat, "NJ")
+
+# Outpatient Relative Price: By Decile
+qualtable(rand, rp_op_dec_cat, "NJ")
+
+# Inpatient Relative Price: By Decile
+qualtable(rand, rp_ip_dec_cat, "NJ")
+```
+
+### *New York*
+
+```{r}
+# Outpatient Relative Price : By 50% Blocks
+qualtable(rand, rp_op_cat, "NY")
+
+# Inpatient Relative Price: By 50% Blocks
+qualtable(rand, rp_ip_cat, "NY")
+
+# Outpatient Relative Price: By Quartile
+qualtable(rand, rp_op_quart_state_cat, "NY")
+
+# Inpatient Relative Price: By Quartile
+qualtable(rand, rp_ip_quart_state_cat, "NY")
+```
+
+### *Pennsylvania*
+
+```{r}
+# Outpatient Relative Price : By 50% Blocks
+qualtable(rand, rp_op_cat, "PA")
+
+# Inpatient Relative Price: By 50% Blocks
+qualtable(rand, rp_ip_cat, "PA")
+
+# Outpatient Relative Price: By Quartile
+qualtable(rand, rp_op_quart_state_cat, "PA")
+
+# Inpatient Relative Price: By Quartile
+qualtable(rand, rp_ip_quart_state_cat, "PA")
+```
+
+## State By State Comparisons - NEEDS EDITS
+
+```{r}
+state_comparison <- rand %>%
+  group_by(state) %>%
+  summarize(
+    n_rated = sum(!is.na(five_star)),
+    mean_five_star = mean(five_star, na.rm = TRUE),
+    prop_4_or_5 = mean(five_star >= 4, na.rm = TRUE),
+    prop_1_or_2 = mean(five_star <= 2, na.rm = TRUE),
+    mean_rp_op = mean(rp_op, na.rm = TRUE),
+    median_rp_op = median(rp_op, na.rm = TRUE),
+    .groups = "drop"
+  )
+state_comparison
+```
+
+# Main Tables: Finances
+
+## -- 2020 - 2022 Average Financials –-
+
+## All States (NJ, NY PA)
+
+```{r}
+# Outpatient: By 50% Blocks
+op_table_fin_2022 <- fintable(rand_fin2022, rp_op_cat, mean_net_income, mean_net_profit)
+op_table_fin_2022
+
+# Inpatient: By 50% Blocks
+ip_table_fin_2022 <- fintable(rand_fin2022, rp_ip_cat, mean_net_income, mean_net_profit)
+ip_table_fin_2022
+
+# Outpatient: By Quartile
+op_table_fin_2022_quart <- fintable(rand_fin2022, rp_op_quart_cat, mean_net_income, mean_net_profit)
+op_table_fin_2022_quart
+
+# Inpatient: By Quartile
+ip_table_fin_2022_quart <- fintable(rand_fin2022, rp_ip_quart_cat, mean_net_income, mean_net_profit)
+ip_table_fin_2022_quart
+
+```
+
+## State-By-State Breakdowns
+
+### *New Jersey*
+
+```{r}
+# Outpatient: By 50% Blocks
+fintable(rand_fin2022, rp_op_cat, mean_net_income, mean_net_profit, "NJ")
+
+# Inpatient: By 50% Blocks
+fintable(rand_fin2022, rp_ip_cat, mean_net_income, mean_net_profit, "NJ")
+
+# Outpatient: By Quartile
+fintable(rand_fin2022, rp_op_quart_state_cat, mean_net_income, mean_net_profit, "NJ")
+
+# Inpatient: By Quartile
+fintable(rand_fin2022, rp_ip_quart_state_cat, mean_net_income, mean_net_profit, "NJ")
+```
+
+### *New York*
+
+```{r}
+# Outpatient: By 50% Blocks
+fintable(rand_fin2022, rp_op_cat, mean_net_income, mean_net_profit, "NY")
+
+# Inpatient: By 50% Blocks
+fintable(rand_fin2022, rp_ip_cat, mean_net_income, mean_net_profit, "NY")
+
+# Outpatient: By Quartile
+fintable(rand_fin2022, rp_op_quart_state_cat, mean_net_income, mean_net_profit, "NY")
+
+# Inpatient: By Quartile
+fintable(rand_fin2022, rp_ip_quart_state_cat, mean_net_income, mean_net_profit, "NY")
+```
+
+### *Pennsylvania*
+
+```{r}
+# Outpatient: By 50% Blocks
+fintable(rand_fin2022, rp_op_cat, mean_net_income, mean_net_profit, "PA")
+
+# Inpatient: By 50% Blocks
+fintable(rand_fin2022, rp_ip_cat, mean_net_income, mean_net_profit, "PA")
+
+# Outpatient: By Quartile
+fintable(rand_fin2022, rp_op_quart_state_cat, mean_net_income, mean_net_profit, "PA")
+
+# Inpatient: By Quartile
+fintable(rand_fin2022, rp_ip_quart_state_cat, mean_net_income, mean_net_profit, "PA")
+```
+
+## -- 2024 Financials –-
+
+```{r}
+# Outpatient: By 50% Blocks
+op_table_fin_2024 <- fintable(rand_fin2024, rp_op_cat, net_income, net_profit)
+op_table_fin_2024
+
+# Inpatient: By 50% Blocks
+ip_table_fin_2024 <- fintable(rand_fin2024, rp_ip_cat, net_income, net_profit)
+ip_table_fin_2024
+
+# Outpatient: By Quartile
+op_table_fin_2024_quart <- fintable(rand_fin2024, rp_op_quart_cat, net_income, net_profit)
+op_table_fin_2024_quart
+
+# Inpatient: By Quartile
+ip_table_fin_2024_quart <- fintable(rand_fin2024, rp_ip_quart_cat, net_income, net_profit)
+ip_table_fin_2024_quart
+```
+
+## State Breakdown
+
+```{r}
+```
+
+# Fancy regressions
+
+```{r}
+# OUTPATIENT - regressions checking for price x net profit margin relationship
+
+## 2020-2022
+lm(mean_net_profit ~ rp_op, data = rand_fin2022) %>% summary
+
+## 2024
+lm(net_profit ~ rp_op, data = rand_fin2024) %>% summary
+
+### For every 100 percentage point (pp) increase in relative price, net profit margin rises
+### by 1.4 pp in 2020-2022 and 2.8 pp in 2024. This is equivalent to a 0.014 pp and 
+### 0.028 pp increase in net profit margin for for every 1 pp increase in relative price.
+
+## Regressions by state - 2020 - 2022
+for (s in c("NJ", "NY", "PA")) {
+  cat("--- 2020-2022:", s, "---\n")
+  lm(mean_net_profit ~ rp_op, data = rand_fin2022 %>% filter(state == s)) %>% summary() %>% print()
+}
+
+## Regressions by state -  2024
+for (s in c("NJ", "NY", "PA")) {
+  cat("--- 2024:", s, "---\n")
+  lm(net_profit ~ rp_op, data = rand_fin2024 %>% filter(state == s)) %>% summary() %>% print()
+}
+
+# INPATIENT - regressions checking for price x net profit margin relationship
+
+## 2020-2022
+lm(mean_net_profit ~ rp_ip, data = rand_fin2022) %>% summary
+
+## 2024
+lm(net_profit ~ rp_ip, data = rand_fin2024) %>% summary
+
+### 
+
+## Regressions by state - 2020 - 2022
+for (s in c("NJ", "NY", "PA")) {
+  cat("--- 2020-2022:", s, "---\n")
+  lm(mean_net_profit ~ rp_ip, data = rand_fin2022 %>% filter(state == s)) %>% summary() %>% print()
+}
+
+## Regressions by state -  2024
+for (s in c("NJ", "NY", "PA")) {
+  cat("--- 2024:", s, "---\n")
+  lm(net_profit ~ rp_ip, data = rand_fin2024 %>% filter(state == s)) %>% summary() %>% print()
+}
+```
