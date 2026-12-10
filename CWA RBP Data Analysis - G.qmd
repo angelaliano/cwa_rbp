@@ -338,7 +338,7 @@ qualtable(rand, rp_op_quart_state_cat, "PA")
 qualtable(rand, rp_ip_quart_state_cat, "PA")
 ```
 
-## State By State Comparisons - NEEDS EDITS
+## State By State Comparisons
 
 ```{r}
 state_comparison <- rand %>%
